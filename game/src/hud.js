@@ -1,452 +1,555 @@
-// Cockpit instruments and HUD: compass tape, altitude / speed / heading
-// readouts, attitude ball, dials, throttle, fuel, thermal-lift gauge,
-// wind-vector arrow, ring-approach cue, minimap and warnings.
-import { compassDeg, objectivePoint, angleWrap } from "./flight.js";
+// Skyhook Courier — canvas HUD: compass ribbon, objective card, route
+// minimap, instrument dashboard, approach cue, warnings, floating text.
+// Everything is drawn from the flight state object each frame; the only
+// styling language is deep translucent panels with gold accents.
 
-const INK = "#1d2733";
-const CREAM = "#fff6e3";
-const GOLD = "#ffb84d";
-const TEAL = "#2ec4b6";
+const PANEL = "rgba(11, 17, 29, 0.74)";
+const PANEL_EDGE = "rgba(255, 207, 110, 0.38)";
+const INK = "#f6efdc";
+const MUTED = "#aebbd2";
+const GOLD = "#ffcf6e";
+const TEAL = "#7de8d8";
+const GREEN = "#8fe3a8";
+const RED = "#ff8a70";
+const FONT = "system-ui, 'Segoe UI', sans-serif";
 
 export function roundRect(ctx, x, y, w, h, r) {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
   ctx.closePath();
 }
 
-function panel(ctx, x, y, w, h, alpha = 0.72) {
-  ctx.save();
-  ctx.fillStyle = `rgba(18,28,38,${alpha})`;
-  roundRect(ctx, x, y, w, h, 14);
+function panel(ctx, x, y, w, h, r = 14) {
+  roundRect(ctx, x, y, w, h, r);
+  ctx.fillStyle = PANEL;
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,246,227,0.35)";
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = PANEL_EDGE;
+  ctx.lineWidth = 1.2;
   ctx.stroke();
-  ctx.restore();
 }
 
-function label(ctx, text, x, y, size = 13, color = "rgba(255,246,227,0.75)", align = "center") {
-  ctx.save();
+function label(ctx, text, x, y, size = 11, color = MUTED, align = "left") {
   ctx.fillStyle = color;
-  ctx.font = `700 ${size}px system-ui, sans-serif`;
+  ctx.font = `700 ${size}px ${FONT}`;
   ctx.textAlign = align;
   ctx.textBaseline = "middle";
   ctx.fillText(text, x, y);
-  ctx.restore();
 }
 
-function bigValue(ctx, text, x, y, size = 30, color = CREAM) {
-  ctx.save();
+function value(ctx, text, x, y, size = 22, color = INK, align = "center") {
   ctx.fillStyle = color;
-  ctx.font = `800 ${size}px system-ui, sans-serif`;
-  ctx.textAlign = "center";
+  ctx.font = `800 ${size}px ${FONT}`;
+  ctx.textAlign = align;
   ctx.textBaseline = "middle";
   ctx.fillText(text, x, y);
-  ctx.restore();
 }
 
-// Top strip: ALT / SPD / HDG with a scrolling compass tape between them.
-export function drawTopHud(ctx, s, w) {
-  const altFt = Math.round(s.y * 3.281);
-  const spdKt = Math.round(s.speed * 1.944);
-  const hdg = Math.round(compassDeg(s.heading)) % 360;
-  panel(ctx, w / 2 - 330, 14, 660, 88);
-  label(ctx, "ALTITUDE", w / 2 - 258, 34);
-  bigValue(ctx, `${altFt.toLocaleString()} ft`, w / 2 - 258, 64, 27);
-  label(ctx, "AIRSPEED", w / 2 + 258, 34);
-  bigValue(ctx, `${spdKt} kt`, w / 2 + 258, 64, 27, s.stall ? "#ff7a66" : CREAM);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const headingDeg = (s) => ((s.heading * 180 / Math.PI) % 360 + 360) % 360;
+const knots = (ms) => Math.round(ms * 1.944);
 
-  // Compass tape.
-  const cx = w / 2, cy = 51, tapeW = 300;
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60);
+  const r = Math.floor(sec % 60);
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+// ---------------------------------------------------------------- top bar
+// Altitude readout left, airspeed right, scrolling compass ribbon between.
+export function drawTopHud(ctx, s, W) {
+  const w = 560, h = 78, x = W / 2 - w / 2, y = 14;
+  panel(ctx, x, y, w, h, 16);
+
+  // Altitude block
+  label(ctx, "ALTITUDE", x + 22, y + 20, 10);
+  value(ctx, `${Math.max(0, Math.round(s.y))}`, x + 22, y + 47, 27, INK, "left");
+  label(ctx, "m", x + 22 + ctx.measureText(`${Math.max(0, Math.round(s.y))}`).width + 34,
+        y + 52, 12, MUTED);
+  const vsArrow = s.vy > 0.6 ? "▲" : s.vy < -0.6 ? "▼" : "●";
+  label(ctx, `${vsArrow} ${Math.abs(s.vy).toFixed(1)} m/s`, x + 22, y + 68, 11,
+        s.vy >= 0 ? TEAL : RED);
+
+  // Airspeed block (stall band turns the number red)
+  const kt = knots(s.speed);
+  label(ctx, "AIRSPEED", x + w - 22, y + 20, 10, MUTED, "right");
+  value(ctx, `${kt}`, x + w - 52, y + 47, 27, s.stall ? RED : INK, "right");
+  label(ctx, "kt", x + w - 22, y + 52, 12, MUTED, "right");
+  label(ctx, s.stall ? "STALL!" : `${Math.round(s.speed * 3.6)} km/h`,
+        x + w - 22, y + 68, 11, s.stall ? RED : MUTED, "right");
+
+  // Compass ribbon: ticks every 15°, cardinals named, gold lubber line.
+  const cx = W / 2, ribbonW = 300, top = y + 12;
+  const hdg = headingDeg(s);
   ctx.save();
-  roundRect(ctx, cx - tapeW / 2, 24, tapeW, 54, 10);
+  roundRect(ctx, cx - ribbonW / 2, top, ribbonW, 40, 8);
   ctx.clip();
-  ctx.fillStyle = "rgba(255,246,227,0.08)";
-  ctx.fillRect(cx - tapeW / 2, 24, tapeW, 54);
-  const pxPerDeg = 3.1;
-  const exactHdg = compassDeg(s.heading);
-  for (let deg = Math.floor((exactHdg - 70) / 5) * 5; deg <= exactHdg + 70; deg += 5) {
-    const wrapped = ((deg % 360) + 360) % 360;
-    const x = cx + (deg - exactHdg) * pxPerDeg;
-    const major = wrapped % 30 === 0;
-    ctx.strokeStyle = major ? CREAM : "rgba(255,246,227,0.45)";
+  ctx.fillStyle = "rgba(255,255,255,0.05)";
+  ctx.fillRect(cx - ribbonW / 2, top, ribbonW, 40);
+  const pxPerDeg = ribbonW / 90;               // 90° visible across ribbon
+  const names = { 0: "N", 45: "NE", 90: "E", 135: "SE",
+                  180: "S", 225: "SW", 270: "W", 315: "NW" };
+  for (let d = -60; d <= 60; d += 5) {
+    const deg = ((Math.round(hdg / 5) * 5 + d) % 360 + 360) % 360;
+    const offset = ((deg - hdg + 540) % 360) - 180;
+    const tx = cx + offset * pxPerDeg;
+    if (tx < cx - ribbonW / 2 || tx > cx + ribbonW / 2) continue;
+    const major = deg % 45 === 0, mid = deg % 15 === 0;
+    ctx.strokeStyle = major ? GOLD : "rgba(246,239,220,0.55)";
     ctx.lineWidth = major ? 2 : 1;
     ctx.beginPath();
-    ctx.moveTo(x, 62);
-    ctx.lineTo(x, major ? 48 : 55);
+    ctx.moveTo(tx, top + 4);
+    ctx.lineTo(tx, top + (major ? 16 : mid ? 12 : 8));
     ctx.stroke();
-    if (major) {
-      const name = { 0: "N", 90: "E", 180: "S", 270: "W" }[wrapped] || String(wrapped / 10).padStart(2, "0");
-      label(ctx, name, x, 38, 14, wrapped === 0 ? GOLD : CREAM);
-    }
+    if (major) label(ctx, names[deg], tx, top + 27, 13, GOLD, "center");
+    else if (mid) label(ctx, `${Math.round(deg / 10)}`, tx, top + 27, 10, MUTED, "center");
   }
   ctx.restore();
-  ctx.fillStyle = GOLD;
+  ctx.fillStyle = GOLD;                        // lubber triangle
   ctx.beginPath();
-  ctx.moveTo(cx - 7, 20); ctx.lineTo(cx + 7, 20); ctx.lineTo(cx, 31); ctx.closePath();
+  ctx.moveTo(cx - 6, top - 1);
+  ctx.lineTo(cx + 6, top - 1);
+  ctx.lineTo(cx, top + 8);
+  ctx.closePath();
   ctx.fill();
-  label(ctx, `HEADING ${String(hdg).padStart(3, "0")}°`, cx, 90, 14, GOLD);
-  void cy;
+  value(ctx, `${String(Math.round(hdg) % 360).padStart(3, "0")}°`, cx, y + 66, 16, GOLD);
 }
 
-// Left card: objective, score, combo, timer, wind vector, thermal state.
+// ---------------------------------------------------------- objective card
 export function drawObjectiveCard(ctx, s, now) {
-  panel(ctx, 16, 14, 248, 176);
-  const obj = objectivePoint(s);
-  const dist = Math.round(Math.hypot(obj.x - s.x, obj.z - s.z));
-  label(ctx, s.route.name.toUpperCase(), 34, 36, 13, GOLD, "left");
-  label(ctx, obj.label, 34, 60, 21, CREAM, "left");
-  label(ctx, `${dist.toLocaleString()} m ahead`, 34, 84, 14, "rgba(255,246,227,0.8)", "left");
-  const hit = s.course.rings.filter((r) => r.state === "hit").length;
-  label(ctx, `Rings ${hit}/${s.course.rings.length}`, 34, 108, 14, TEAL, "left");
-  const mm = String(Math.floor(s.time / 60));
-  const ss = String(Math.floor(s.time % 60)).padStart(2, "0");
-  label(ctx, `Time ${mm}:${ss}  ·  par ${Math.floor(s.route.par / 60)}:${String(s.route.par % 60).padStart(2, "0")}`,
-    34, 130, 13, "rgba(255,246,227,0.75)", "left");
-
-  // Wind vector: arrow shows where the wind pushes you relative to the
-  // nose (up = tailwind), length scaled by current gusty strength.
-  const wx = 52, wy = 162;
-  ctx.save();
-  ctx.beginPath(); ctx.arc(wx, wy, 17, 0, Math.PI * 2);
-  ctx.fillStyle = "rgba(255,246,227,0.1)"; ctx.fill();
-  ctx.strokeStyle = "rgba(255,246,227,0.4)"; ctx.lineWidth = 1.2; ctx.stroke();
-  // Nose marker at the top of the dial.
+  const x = 16, y = 14, w = 252, h = 168;
+  panel(ctx, x, y, w, h, 16);
   ctx.fillStyle = GOLD;
-  ctx.beginPath();
-  ctx.moveTo(wx - 4, wy - 17); ctx.lineTo(wx + 4, wy - 17); ctx.lineTo(wx, wy - 11);
-  ctx.closePath(); ctx.fill();
-  const pushDeg = (s.route.windDir + 180) % 360;
-  const rel = angleWrap((pushDeg - compassDeg(s.heading)) * Math.PI / 180);
-  const len = 5 + Math.min(11, s.windNow * 0.85);
-  const ax = wx + Math.sin(rel) * len, ay = wy - Math.cos(rel) * len;
-  ctx.strokeStyle = "#9be8dd"; ctx.lineWidth = 2.6; ctx.lineCap = "round";
-  ctx.beginPath(); ctx.moveTo(wx, wy); ctx.lineTo(ax, ay); ctx.stroke();
-  ctx.fillStyle = "#9be8dd";
-  ctx.save();
-  ctx.translate(ax, ay);
-  ctx.rotate(rel);
-  ctx.beginPath();
-  ctx.moveTo(0, -6); ctx.lineTo(4, 2); ctx.lineTo(-4, 2); ctx.closePath(); ctx.fill();
-  ctx.restore();
-  ctx.restore();
-  label(ctx, `Wind ${s.route.windDir}° · ${Math.round(s.windNow * 1.944)} kt`,
-    78, 162, 13, "rgba(255,246,227,0.85)", "left");
+  roundRect(ctx, x, y, 5, h, 2);
+  ctx.fill();
 
-  panel(ctx, 16, 200, 248, 74);
-  label(ctx, "SCORE", 34, 220, 12, "rgba(255,246,227,0.7)", "left");
-  bigValue(ctx, s.score.toLocaleString(), 108, 250, 30);
-  if (s.combo > 1) {
-    const pulse = 1 + Math.sin(now * 0.012) * 0.08;
-    ctx.save();
-    ctx.translate(218, 244);
-    ctx.scale(pulse, pulse);
-    bigValue(ctx, `×${s.combo}`, 0, 0, 26, GOLD);
-    ctx.restore();
-    label(ctx, "COMBO", 218, 220, 11, GOLD);
-    ctx.fillStyle = "rgba(255,184,77,0.85)";
-    ctx.fillRect(188, 262, 60 * Math.max(0, s.comboTimer / 14), 4);
+  label(ctx, s.route.name.toUpperCase(), x + 18, y + 22, 15, INK);
+  label(ctx, `${s.difficulty.name} · wind ${Math.round(s.windNow)} m/s`,
+        x + 18, y + 42, 11);
+
+  const rings = s.course.rings;
+  const hit = rings.filter((r) => r.state === "hit").length;
+  let objective;
+  if (s.phase === "rings") {
+    objective = `Ring ${Math.min(s.ringIndex + 1, rings.length)} of ${rings.length}` +
+      (s.ringDist > 0 ? ` · ${Math.round(s.ringDist)} m` : "");
+  } else if (s.phase === "final") {
+    objective = "Land on the runway";
+  } else if (s.phase === "landed") {
+    objective = "Delivered — nice flying";
+  } else {
+    objective = "Route abandoned";
   }
+  const pulse = s.phase === "final" ? 0.75 + 0.25 * Math.sin(now * 0.006) : 1;
+  ctx.globalAlpha = pulse;
+  label(ctx, objective, x + 18, y + 66, 14, TEAL);
+  ctx.globalAlpha = 1;
+
+  // Ring pips: filled gold = hit, hollow = pending, crossed = missed/clipped.
+  const pipY = y + 92, gap = Math.min(24, (w - 36) / Math.max(1, rings.length));
+  rings.forEach((r, i) => {
+    const px = x + 26 + i * gap;
+    ctx.beginPath();
+    ctx.arc(px, pipY, 7, 0, Math.PI * 2);
+    if (r.state === "hit") { ctx.fillStyle = GOLD; ctx.fill(); }
+    else if (r.state === "pending") {
+      ctx.strokeStyle = i === s.ringIndex ? TEAL : MUTED;
+      ctx.lineWidth = i === s.ringIndex ? 2.4 : 1.4;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = RED; ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(px - 4, pipY - 4); ctx.lineTo(px + 4, pipY + 4);
+      ctx.moveTo(px + 4, pipY - 4); ctx.lineTo(px - 4, pipY + 4);
+      ctx.stroke();
+    }
+  });
+
+  label(ctx, "SCORE", x + 18, y + 122, 10);
+  value(ctx, Math.round(s.score).toLocaleString(), x + 18, y + 144, 24, GOLD, "left");
+  if (s.combo >= 2) {
+    label(ctx, `×${s.combo} streak`, x + w - 16, y + 144, 14, "#ffb84d", "right");
+  }
+  const overPar = s.time > s.route.par;
+  label(ctx, `${fmtTime(s.time)} / par ${fmtTime(s.route.par)}`,
+        x + w - 16, y + 122, 11, overPar ? RED : MUTED, "right");
 }
 
-// Right minimap: course line, rings, thermals, runway and the plane.
-export function drawMinimap(ctx, s, w) {
-  const mw = 196, mh = 196, x0 = w - mw - 16, y0 = 14;
-  panel(ctx, x0, y0, mw, mh, 0.66);
+// ---------------------------------------------------------------- minimap
+// North-up route plot fitted to the course bounds.
+export function drawMinimap(ctx, s, W) {
+  const size = 196, x = W - size - 16, y = 14;
+  panel(ctx, x, y, size, size + 30, 16);
+  label(ctx, "ROUTE", x + 14, y + 16, 10);
+  label(ctx, "N ↑", x + size - 14, y + 16, 11, GOLD, "right");
+
   const pts = s.course.points;
-  let minX = 1e9, maxX = -1e9, minZ = 1e9, maxZ = -1e9;
-  for (const p of pts) {
-    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
-    minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
-  }
-  const pad = 500;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  const grow = (px, pz) => {
+    minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+    minZ = Math.min(minZ, pz); maxZ = Math.max(maxZ, pz);
+  };
+  pts.forEach((p) => grow(p.x, p.z));
+  s.course.thermals.forEach((t) => grow(t.x, t.z));
+  grow(s.x, s.z);
+  const pad = 260;
   minX -= pad; maxX += pad; minZ -= pad; maxZ += pad;
-  const scale = Math.min((mw - 24) / (maxX - minX), (mh - 40) / (maxZ - minZ));
-  const ox = x0 + mw / 2 - (minX + maxX) / 2 * scale;
-  const oy = y0 + mh / 2 + 8 - (minZ + maxZ) / 2 * scale;
-  const px = (x) => ox + x * scale;
-  const pz = (z) => oy + z * scale;
+  const scale = Math.min((size - 24) / (maxX - minX), (size - 24) / (maxZ - minZ));
+  const ox = x + size / 2 - ((minX + maxX) / 2) * scale;
+  const oy = y + 30 + size / 2 - ((minZ + maxZ) / 2) * scale;
+  const mx = (wx) => ox + wx * scale;
+  const my = (wz) => oy + wz * scale;   // -z is north, drawn up
+
   ctx.save();
-  ctx.strokeStyle = "rgba(255,246,227,0.4)";
-  ctx.lineWidth = 2;
+  roundRect(ctx, x + 6, y + 28, size - 12, size - 6, 10);
+  ctx.clip();
+  ctx.fillStyle = "rgba(125, 232, 216, 0.05)";
+  ctx.fillRect(x + 6, y + 28, size - 12, size - 6);
+
+  // Planned route line.
+  ctx.strokeStyle = "rgba(246, 239, 220, 0.4)";
+  ctx.lineWidth = 1.6;
   ctx.setLineDash([5, 5]);
   ctx.beginPath();
-  pts.forEach((p, i) => i === 0 ? ctx.moveTo(px(p.x), pz(p.z)) : ctx.lineTo(px(p.x), pz(p.z)));
+  pts.forEach((p, i) => i ? ctx.lineTo(mx(p.x), my(p.z)) : ctx.moveTo(mx(p.x), my(p.z)));
   ctx.stroke();
   ctx.setLineDash([]);
-  // Thermals as warm spiral dots.
+
+  // Thermals: warm spiral dots, dim once visited.
   for (const t of s.course.thermals) {
     ctx.beginPath();
-    ctx.arc(px(t.x), pz(t.z), 6, 0, Math.PI * 2);
-    ctx.strokeStyle = t.visited ? "rgba(155,232,221,0.75)" : GOLD;
-    ctx.lineWidth = 2;
+    ctx.arc(mx(t.x), my(t.z), Math.max(4, t.radius * scale), 0, Math.PI * 2);
+    ctx.fillStyle = t.visited ? "rgba(255,184,77,0.10)" : "rgba(255,184,77,0.22)";
+    ctx.fill();
+    ctx.strokeStyle = t.visited ? "rgba(255,184,77,0.35)" : "#ffb84d";
+    ctx.lineWidth = 1.2;
     ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(px(t.x), pz(t.z), 2.2, 0, Math.PI * 2);
-    ctx.fillStyle = t.visited ? "rgba(155,232,221,0.75)" : GOLD;
-    ctx.fill();
+    label(ctx, "≋", mx(t.x), my(t.z), 11, "#ffb84d", "center");
   }
-  s.course.rings.forEach((ring, i) => {
+
+  // Rings coloured by state; the active one gets a halo.
+  s.course.rings.forEach((r, i) => {
+    const rx = mx(r.x), ry = my(r.z);
+    if (i === s.ringIndex && s.phase === "rings") {
+      ctx.beginPath();
+      ctx.arc(rx, ry, 10, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(125,232,216,0.7)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
     ctx.beginPath();
-    ctx.arc(px(ring.x), pz(ring.z), i === s.ringIndex ? 7 : 5, 0, Math.PI * 2);
-    ctx.fillStyle = ring.state === "hit" ? TEAL
-      : ring.state === "pending" ? (i === s.ringIndex ? GOLD : "rgba(255,246,227,0.85)")
-      : "#ff7a66";
+    ctx.arc(rx, ry, 5, 0, Math.PI * 2);
+    ctx.fillStyle = r.state === "hit" ? GOLD
+      : r.state === "pending" ? TEAL : RED;
     ctx.fill();
-    ctx.strokeStyle = INK; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.strokeStyle = "rgba(11,17,29,0.8)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
   });
+
+  // Runway strip, oriented along its heading.
   const rw = s.course.runway;
+  const fx = Math.sin(rw.heading), fz = -Math.cos(rw.heading);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(mx(rw.x - fx * rw.length / 2), my(rw.z - fz * rw.length / 2));
+  ctx.lineTo(mx(rw.x + fx * rw.length / 2), my(rw.z + fz * rw.length / 2));
+  ctx.stroke();
+  ctx.lineCap = "butt";
+
+  // The mail plane: gold dart pointing along its heading.
+  const px = mx(s.x), py = my(s.z);
+  const ang = Math.atan2(-Math.cos(s.heading), Math.sin(s.heading));
   ctx.save();
-  ctx.translate(px(rw.x), pz(rw.z));
-  ctx.rotate(rw.heading);
-  ctx.fillStyle = CREAM;
-  ctx.fillRect(-3, -13, 6, 26);
+  ctx.translate(px, py);
+  ctx.rotate(ang);
+  ctx.fillStyle = GOLD;
+  ctx.strokeStyle = "rgba(11,17,29,0.9)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(9, 0); ctx.lineTo(-6, 5.5); ctx.lineTo(-3, 0); ctx.lineTo(-6, -5.5);
+  ctx.closePath();
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+}
+
+// -------------------------------------------------------------- dashboard
+function gaugeFace(ctx, cx, cy, r, title) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(255,255,255,0.045)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(246,239,220,0.28)";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  label(ctx, title, cx, cy + r + 13, 10, MUTED, "center");
+}
+
+// Dial sweep: value in [lo,hi] maps to -225°..45° (270° of travel).
+function dialAngle(v, lo, hi) {
+  return (-225 + 270 * clamp((v - lo) / (hi - lo), 0, 1)) * Math.PI / 180;
+}
+
+function needle(ctx, cx, cy, r, angle, color = GOLD) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(cx - Math.cos(angle) * r * 0.18, cy - Math.sin(angle) * r * 0.18);
+  ctx.lineTo(cx + Math.cos(angle) * r * 0.82, cy + Math.sin(angle) * r * 0.82);
+  ctx.stroke();
+  ctx.lineCap = "butt";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
   ctx.fillStyle = INK;
-  ctx.fillRect(-1, -13, 2, 26);
-  ctx.restore();
-  ctx.save();
-  ctx.translate(px(s.x), pz(s.z));
-  ctx.rotate(s.heading);
-  ctx.fillStyle = "#ff6b4a";
-  ctx.beginPath();
-  ctx.moveTo(0, -10); ctx.lineTo(7, 8); ctx.lineTo(0, 4); ctx.lineTo(-7, 8); ctx.closePath();
   ctx.fill();
-  ctx.strokeStyle = CREAM; ctx.lineWidth = 1.4; ctx.stroke();
-  ctx.restore();
-  ctx.restore();
-  label(ctx, "CHART", x0 + mw / 2, y0 + 16, 11, "rgba(255,246,227,0.7)");
-  label(ctx, "N", x0 + mw - 20, y0 + 16, 12, GOLD);
 }
 
-function dial(ctx, cx, cy, r, title, drawFace) {
-  ctx.save();
-  ctx.beginPath(); ctx.arc(cx, cy, r + 5, 0, Math.PI * 2);
-  ctx.fillStyle = "#2b2118"; ctx.fill();
-  ctx.strokeStyle = "#c99b5f"; ctx.lineWidth = 2.5; ctx.stroke();
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
-  ctx.clip();
-  drawFace();
-  ctx.restore();
-  label(ctx, title, cx, cy + r + 16, 11, "rgba(255,246,227,0.85)");
-}
-
-function needle(ctx, cx, cy, r, angle, color = "#ff6b4a") {
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.moveTo(-3, 8); ctx.lineTo(0, -r + 8); ctx.lineTo(3, 8); ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-  ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2);
-  ctx.fillStyle = CREAM; ctx.fill();
-}
-
-// Bottom dashboard: attitude ball, altimeter, airspeed, VSI, then throttle /
-// fuel / hull / thermal-lift bars.
-export function drawDashboard(ctx, s, w, h) {
-  const dw = 820, dh = 148, x0 = w / 2 - dw / 2, y0 = h - dh - 12;
-  ctx.save();
-  const grad = ctx.createLinearGradient(0, y0, 0, y0 + dh);
-  grad.addColorStop(0, "rgba(58,42,28,0.94)");
-  grad.addColorStop(1, "rgba(34,24,16,0.96)");
-  ctx.fillStyle = grad;
-  roundRect(ctx, x0, y0, dw, dh, 26);
-  ctx.fill();
-  ctx.strokeStyle = "#c99b5f"; ctx.lineWidth = 2; ctx.stroke();
-  ctx.fillStyle = "#e8c88a";
-  for (const rx of [x0 + 22, x0 + dw - 22]) for (const ry of [y0 + 20, y0 + dh - 20]) {
-    ctx.beginPath(); ctx.arc(rx, ry, 4, 0, Math.PI * 2); ctx.fill();
-  }
-  ctx.restore();
-
-  const cy = y0 + 62, r = 46;
-  // Attitude indicator.
-  dial(ctx, x0 + 120, cy, r, "ATTITUDE", () => {
-    ctx.save();
-    ctx.translate(x0 + 120, cy);
-    ctx.rotate(-s.bank);
-    const pitchPx = s.pitch * 90;
-    ctx.fillStyle = "#5db9e8";
-    ctx.fillRect(-r - 20, -r - 30 + pitchPx, (r + 20) * 2, r + 30);
-    ctx.fillStyle = "#8a5a33";
-    ctx.fillRect(-r - 20, pitchPx, (r + 20) * 2, r + 30);
-    ctx.fillStyle = CREAM;
-    ctx.fillRect(-r - 20, pitchPx - 1.5, (r + 20) * 2, 3);
-    for (const d of [-20, -10, 10, 20]) {
-      const yy = pitchPx - d * 1.6;
-      ctx.fillRect(-16, yy - 1, 32, 2);
-    }
-    ctx.restore();
-    ctx.strokeStyle = GOLD; ctx.lineWidth = 4; ctx.lineCap = "round";
+function dialTicks(ctx, cx, cy, r, lo, hi, step, fmt, dangerFrom = null) {
+  for (let v = lo; v <= hi + 0.001; v += step) {
+    const a = dialAngle(v, lo, hi);
+    const danger = dangerFrom !== null && v >= dangerFrom;
+    ctx.strokeStyle = danger ? RED : "rgba(246,239,220,0.6)";
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.moveTo(x0 + 120 - 30, cy); ctx.lineTo(x0 + 120 - 10, cy);
-    ctx.moveTo(x0 + 120 + 10, cy); ctx.lineTo(x0 + 120 + 30, cy);
+    ctx.moveTo(cx + Math.cos(a) * r * 0.86, cy + Math.sin(a) * r * 0.86);
+    ctx.lineTo(cx + Math.cos(a) * r * 0.97, cy + Math.sin(a) * r * 0.97);
     ctx.stroke();
-    ctx.fillStyle = GOLD;
-    ctx.beginPath(); ctx.arc(x0 + 120, cy, 4, 0, Math.PI * 2); ctx.fill();
-  });
-
-  // Altimeter (feet, one sweep = 1000 ft).
-  const altFt = s.y * 3.281;
-  dial(ctx, x0 + 262, cy, r, "ALTIMETER ft", () => {
-    ctx.fillStyle = "#17222e"; ctx.fillRect(x0 + 262 - r, cy - r, r * 2, r * 2);
-    for (let i = 0; i < 10; i++) {
-      const a = i / 10 * Math.PI * 2 - Math.PI / 2;
-      label(ctx, String(i), x0 + 262 + Math.cos(a) * (r - 13), cy + Math.sin(a) * (r - 13), 15, CREAM);
-    }
-    needle(ctx, x0 + 262, cy, r, (altFt % 1000) / 1000 * Math.PI * 2);
-    needle(ctx, x0 + 262, cy, r * 0.62, (altFt % 10000) / 10000 * Math.PI * 2, CREAM);
-  });
-
-  // Airspeed with stall arc.
-  const kt = s.speed * 1.944;
-  dial(ctx, x0 + 404, cy, r, "AIRSPEED kt", () => {
-    ctx.fillStyle = "#17222e"; ctx.fillRect(x0 + 404 - r, cy - r, r * 2, r * 2);
-    const a0 = Math.PI * 0.75, sweep = Math.PI * 1.5;
-    ctx.strokeStyle = "#ff7a66"; ctx.lineWidth = 6;
-    ctx.beginPath(); ctx.arc(x0 + 404, cy, r - 7, a0, a0 + sweep * (52 / 160)); ctx.stroke();
-    ctx.strokeStyle = TEAL;
-    ctx.beginPath(); ctx.arc(x0 + 404, cy, r - 7, a0 + sweep * (52 / 160), a0 + sweep * (120 / 160)); ctx.stroke();
-    for (let v = 0; v <= 160; v += 20) {
-      const a = a0 + sweep * v / 160;
-      label(ctx, String(v), x0 + 404 + Math.cos(a) * (r - 19), cy + Math.sin(a) * (r - 19), 11, CREAM);
-    }
-    needle(ctx, x0 + 404, cy, r, a0 + sweep * Math.min(160, kt) / 160 + Math.PI / 2);
-  });
-
-  // Vertical speed — the needle swings hard positive inside a thermal.
-  dial(ctx, x0 + 546, cy, r, "CLIMB m/s", () => {
-    ctx.fillStyle = "#17222e"; ctx.fillRect(x0 + 546 - r, cy - r, r * 2, r * 2);
-    for (const v of [-10, -5, 0, 5, 10]) {
-      const a = Math.PI + v / 12 * Math.PI * 0.85;
-      label(ctx, String(Math.abs(v)), x0 + 546 + Math.cos(a) * (r - 17), cy + Math.sin(a) * (r - 17), 11, CREAM);
-    }
-    label(ctx, "+", x0 + 546 + 27, cy - 24, 13, TEAL);
-    label(ctx, "−", x0 + 546 + 27, cy + 24, 13, "#ff7a66");
-    const clamped = Math.max(-12, Math.min(12, s.vy));
-    needle(ctx, x0 + 546, cy, r, Math.PI / 2 + clamped / 12 * Math.PI * 0.85,
-      s.inThermal ? "#ffd97a" : "#ff6b4a");
-  });
-
-  // Bars column: throttle, fuel, hull, thermal lift.
-  const bx = x0 + 628, bw = 152;
-  const bar = (y, title, frac, color, valueText) => {
-    label(ctx, title, bx, y, 11, "rgba(255,246,227,0.8)", "left");
-    label(ctx, valueText, bx + bw, y, 11, CREAM, "right");
-    ctx.fillStyle = "rgba(0,0,0,0.45)";
-    roundRect(ctx, bx, y + 8, bw, 11, 6); ctx.fill();
-    if (frac > 0.01) {
-      ctx.fillStyle = color;
-      roundRect(ctx, bx, y + 8, bw * Math.min(1, frac), 11, 6); ctx.fill();
-    }
-  };
-  bar(y0 + 22, "THROTTLE", s.throttle, GOLD, `${Math.round(s.throttle * 100)}%`);
-  bar(y0 + 56, "FUEL", Math.max(0, s.fuel / s.route.fuel),
-    s.fuel < 16 ? "#ff7a66" : TEAL, `${Math.round(s.fuel)}%`);
-  bar(y0 + 90, "HULL", Math.max(0, s.hull / 100),
-    s.hull < 40 ? "#ff7a66" : "#9be15d", `${Math.max(0, Math.round(s.hull))}%`);
-  bar(y0 + 124, "THERMAL LIFT", s.thermalLift / 10,
-    s.inThermal ? "#ffd97a" : "rgba(255,217,122,0.55)",
-    s.thermalLift > 0.2 ? `+${s.thermalLift.toFixed(1)} m/s` : "—");
+    label(ctx, fmt(v), cx + Math.cos(a) * r * 0.66, cy + Math.sin(a) * r * 0.66,
+          10, danger ? RED : MUTED, "center");
+  }
 }
 
-// Ring-approach cue under the top HUD: distance, closure rate and a
-// centre-alignment pip that turns gold when the line threads the middle.
-export function drawApproachCue(ctx, s, w) {
-  if (s.phase !== "rings" || !s.ringDist) return;
-  const ring = s.course.rings[s.ringIndex];
-  if (!ring) return;
-  const cx = w / 2, cy = 128;
-  panel(ctx, cx - 190, cy - 17, 380, 34, 0.62);
-  const aligned = s.ringAlign < ring.radius * 0.55;
-  const near = s.ringDist < ring.radius * 3.2;
-  label(ctx, `RING ${Math.round(s.ringDist)} m`, cx - 178, cy, 14, CREAM, "left");
-  label(ctx, `closing ${Math.max(0, Math.round(s.ringClosure * 1.944))} kt`,
-    cx - 52, cy, 13, "rgba(255,246,227,0.8)", "left");
-  // Alignment pip on a short track: centre tick = ring middle.
-  const tx = cx + 118, tw = 56;
+function attitudeBall(ctx, s, cx, cy, r) {
   ctx.save();
-  ctx.strokeStyle = "rgba(255,246,227,0.45)"; ctx.lineWidth = 2; ctx.lineCap = "round";
-  ctx.beginPath(); ctx.moveTo(tx - tw, cy); ctx.lineTo(tx + tw, cy); ctx.stroke();
-  ctx.strokeStyle = GOLD;
-  ctx.beginPath(); ctx.moveTo(tx, cy - 7); ctx.lineTo(tx, cy + 7); ctx.stroke();
-  const off = Math.max(-1, Math.min(1, (s.ringLateral || 0) / (ring.radius * 2.4)));
   ctx.beginPath();
-  ctx.arc(tx + off * tw, cy, 6, 0, Math.PI * 2);
-  ctx.fillStyle = aligned ? GOLD : near ? "#ff9a86" : TEAL;
-  ctx.fill();
-  ctx.strokeStyle = INK; ctx.lineWidth = 1.4; ctx.stroke();
-  ctx.restore();
-  if (aligned && s.ringDist < 700) {
-    label(ctx, "CENTRED LINE", cx + 118, cy - 26, 11, GOLD);
-  }
-}
-
-// Centre warnings, objective arrow and the in-thermal banner.
-export function drawWarnings(ctx, s, w, h, now) {
-  if (s.inThermal) {
-    ctx.save();
-    ctx.font = "800 19px system-ui, sans-serif";
-    const msg = `RIDING THE THERMAL  +${s.thermalLift.toFixed(1)} m/s`;
-    const tw = ctx.measureText(msg).width + 40;
-    ctx.fillStyle = "rgba(120,72,16,0.88)";
-    roundRect(ctx, w / 2 - tw / 2, 158, tw, 36, 11);
-    ctx.fill();
-    ctx.strokeStyle = "#ffd97a"; ctx.lineWidth = 2; ctx.stroke();
-    ctx.restore();
-    bigValue(ctx, msg, w / 2, 177, 18, "#fff3d6");
-  } else if (s.warningTimer > 0 && s.warning) {
-    const urgent = /STALL|TERRAIN|ENGINE/.test(s.warning);
-    const blink = urgent && Math.floor(now / 280) % 2 === 0;
-    ctx.save();
-    ctx.font = "800 24px system-ui, sans-serif";
-    const tw = ctx.measureText(s.warning).width + 44;
-    ctx.fillStyle = urgent ? (blink ? "rgba(190,40,28,0.92)" : "rgba(120,24,18,0.92)")
-      : "rgba(18,28,38,0.85)";
-    roundRect(ctx, w / 2 - tw / 2, 156, tw, 44, 12);
-    ctx.fill();
-    ctx.strokeStyle = urgent ? "#ffb0a0" : GOLD;
-    ctx.lineWidth = 2; ctx.stroke();
-    ctx.restore();
-    bigValue(ctx, s.warning, w / 2, 179, 22, "#fff");
-  }
-  // Arrow pointing toward the objective relative to the nose.
-  const obj = objectivePoint(s);
-  const bearing = Math.atan2(obj.x - s.x, -(obj.z - s.z));
-  const rel = angleWrap(bearing - s.heading);
-  if (Math.abs(rel) > 0.12) {
-    ctx.save();
-    ctx.translate(w / 2, 226);
-    ctx.rotate(rel);
-    ctx.fillStyle = GOLD;
-    ctx.strokeStyle = INK; ctx.lineWidth = 1.5;
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.translate(cx, cy);
+  ctx.rotate(-s.bank);
+  const pitchPx = clamp(s.pitch, -0.7, 0.7) * r * 1.15;
+  ctx.fillStyle = "#3d7ea6";                       // sky half
+  ctx.fillRect(-r * 1.5, -r * 1.5 + pitchPx, r * 3, r * 1.5);
+  ctx.fillStyle = "#8a5a33";                       // ground half
+  ctx.fillRect(-r * 1.5, pitchPx, r * 3, r * 1.5);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-r * 1.5, pitchPx); ctx.lineTo(r * 1.5, pitchPx);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(246,239,220,0.65)";
+  ctx.lineWidth = 1.2;
+  for (const deg of [-20, -10, 10, 20]) {          // pitch ladder
+    const yy = pitchPx - deg * r / 45;
+    const half = deg % 20 === 0 ? r * 0.34 : r * 0.2;
     ctx.beginPath();
-    ctx.moveTo(0, -17); ctx.lineTo(10, 8); ctx.lineTo(0, 2); ctx.lineTo(-10, 8); ctx.closePath();
-    ctx.fill(); ctx.stroke();
-    ctx.restore();
+    ctx.moveTo(-half, yy); ctx.lineTo(half, yy);
+    ctx.stroke();
   }
-  void h;
+  ctx.restore();
+  // Fixed aircraft symbol + bank pointer stay upright.
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(cx - r * 0.55, cy); ctx.lineTo(cx - r * 0.16, cy);
+  ctx.moveTo(cx + r * 0.16, cy); ctx.lineTo(cx + r * 0.55, cy);
+  ctx.stroke();
+  ctx.lineCap = "butt";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 3.4, 0, Math.PI * 2);
+  ctx.fillStyle = GOLD;
+  ctx.fill();
+  gaugeFace(ctx, cx, cy, r, "ATTITUDE");
 }
 
-export function drawFloatingTexts(ctx, texts, w, h) {
-  for (const t of texts) {
-    const a = Math.max(0, 1 - t.age / t.life);
-    ctx.save();
-    ctx.globalAlpha = a;
-    ctx.font = `800 ${t.size}px system-ui, sans-serif`;
-    ctx.textAlign = "center";
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = "rgba(20,30,40,0.8)";
-    const y = h * 0.38 - t.age * 46;
-    ctx.strokeText(t.text, w / 2 + t.dx, y);
-    ctx.fillStyle = t.color;
-    ctx.fillText(t.text, w / 2 + t.dx, y);
-    ctx.restore();
+function bar(ctx, x, y, w, frac, color, title, text) {
+  label(ctx, title, x, y - 9, 10);
+  label(ctx, text, x + w, y - 9, 11, INK, "right");
+  roundRect(ctx, x, y, w, 9, 4.5);
+  ctx.fillStyle = "rgba(255,255,255,0.10)";
+  ctx.fill();
+  const f = clamp(frac, 0, 1);
+  if (f > 0.015) {
+    roundRect(ctx, x, y, w * f, 9, 4.5);
+    ctx.fillStyle = color;
+    ctx.fill();
   }
+}
+
+export function drawDashboard(ctx, s, W, H) {
+  const w = 780, h = 148, x = W / 2 - w / 2, y = H - h - 14;
+  panel(ctx, x, y, w, h, 18);
+  const cy = y + 64, r = 46;
+
+  // Airspeed dial with red stall arc at the low end.
+  const asx = x + 78;
+  gaugeFace(ctx, asx, cy, r, "AIRSPEED kt");
+  ctx.strokeStyle = RED;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(asx, cy, r * 0.92, dialAngle(0, 0, 160), dialAngle(52, 0, 160));
+  ctx.stroke();
+  dialTicks(ctx, asx, cy, r, 0, 160, 40, (v) => `${v}`);
+  needle(ctx, asx, cy, r, dialAngle(knots(s.speed), 0, 160), s.stall ? RED : GOLD);
+
+  attitudeBall(ctx, s, x + 196, cy, r);
+
+  // Altimeter: one sweep per 1000 m, digital window underneath.
+  const alx = x + 314;
+  gaugeFace(ctx, alx, cy, r, "ALTIMETER m");
+  dialTicks(ctx, alx, cy, r, 0, 1000, 200, (v) => `${v / 100}`);
+  needle(ctx, alx, cy, r, dialAngle(((s.y % 1000) + 1000) % 1000, 0, 1000));
+  value(ctx, `${Math.max(0, Math.round(s.y))}`, alx, cy + 24, 14, TEAL);
+
+  // Vertical speed: needle centred at zero, ±15 m/s full scale.
+  const vsx = x + 432;
+  gaugeFace(ctx, vsx, cy, r, "CLIMB m/s");
+  for (const v of [-15, -10, -5, 0, 5, 10, 15]) {
+    const a = (-90 + v * 8) * Math.PI / 180;
+    ctx.strokeStyle = v === 0 ? GOLD : "rgba(246,239,220,0.6)";
+    ctx.lineWidth = v === 0 ? 2.2 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(vsx + Math.cos(a) * r * 0.85, cy + Math.sin(a) * r * 0.85);
+    ctx.lineTo(vsx + Math.cos(a) * r * 0.97, cy + Math.sin(a) * r * 0.97);
+    ctx.stroke();
+    if (v % 10 === 0 || v === 0) {
+      label(ctx, v > 0 ? `+${v}` : `${v}`,
+            vsx + Math.cos(a) * r * 0.64, cy + Math.sin(a) * r * 0.64,
+            10, MUTED, "center");
+    }
+  }
+  needle(ctx, vsx, cy, r,
+         (-90 + clamp(s.vy, -15, 15) * 8) * Math.PI / 180,
+         s.inThermal ? "#ffb84d" : TEAL);
+
+  // Right stack: throttle, fuel, hull, thermal lift.
+  const bx = x + 512, bw = w - 512 - 26;
+  bar(ctx, bx, y + 26, bw, s.throttle, GOLD, "THROTTLE",
+      `${Math.round(s.throttle * 100)}%`);
+  const fuelFrac = s.fuel / Math.max(1, s.route.fuel);
+  bar(ctx, bx, y + 58, bw, fuelFrac,
+      fuelFrac < 0.22 ? RED : TEAL, "FUEL", `${Math.max(0, Math.round(s.fuel))}`);
+  bar(ctx, bx, y + 90, bw, s.hull / 100,
+      s.hull < 35 ? RED : GREEN, "HULL", `${Math.max(0, Math.round(s.hull))}%`);
+  const lift = clamp(s.thermalLift || 0, 0, 12);
+  bar(ctx, bx, y + 122, bw, lift / 12,
+      s.inThermal ? "#ffb84d" : "rgba(255,184,77,0.45)", "THERMAL LIFT",
+      s.inThermal ? `+${lift.toFixed(1)} m/s` : "—");
+}
+
+// ------------------------------------------------------------ approach cue
+// A small reticle under the compass: the dot is where the next ring sits
+// relative to the nose (sideways + height), gold when centred in the gate.
+export function drawApproachCue(ctx, s, W) {
+  if (s.phase !== "rings" && s.phase !== "final") return;
+  const ring = s.course.rings[s.ringIndex];
+  const cx = W / 2, cy = 138;
+
+  let dx = 0, dy = 0, dist = 0, title = "";
+  if (s.phase === "rings" && ring) {
+    dx = s.ringLateral || 0;
+    dy = s.y - ring.y;
+    dist = s.ringDist || 0;
+    title = `NEXT RING ${Math.round(dist)} m`;
+  } else {
+    const rw = s.course.runway;
+    dist = Math.hypot(s.x - rw.x, s.z - rw.z);
+    dy = s.y - rw.alt;
+    title = `RUNWAY ${Math.round(dist)} m · ${Math.round(dy)} m above`;
+  }
+
+  const w = 240, h = 64, x = cx - w / 2, y = cy - h / 2;
+  panel(ctx, x, y, w, h, 14);
+  label(ctx, title, cx, y + 14, 11, MUTED, "center");
+
+  // Alignment track: dot clamped to ±90 m of offset.
+  const trackY = y + 38, half = 92;
+  ctx.strokeStyle = "rgba(246,239,220,0.35)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx - half, trackY); ctx.lineTo(cx + half, trackY);
+  ctx.stroke();
+  const gateHalf = ring ? clamp(ring.radius, 18, 60) / 90 * half : 14;
+  roundRect(ctx, cx - gateHalf, trackY - 9, gateHalf * 2, 18, 6);
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  const dotX = cx + clamp(dx, -90, 90) / 90 * half;
+  const dotY = trackY + clamp(dy, -60, 60) / 60 * 10;
+  const centred = Math.abs(dx) < (ring ? ring.radius * 0.45 : 20) &&
+                  Math.abs(dy) < (ring ? ring.radius * 0.45 : 25);
+  ctx.beginPath();
+  ctx.arc(dotX, dotY, 6, 0, Math.PI * 2);
+  ctx.fillStyle = centred ? GREEN : TEAL;
+  ctx.fill();
+  ctx.strokeStyle = "rgba(11,17,29,0.85)";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  if (s.phase === "rings" && s.ringClosure > 1) {
+    label(ctx, `closing ${Math.round(s.ringClosure)} m/s`, cx, y + h - 8,
+          10, MUTED, "center");
+  } else if (s.phase === "rings") {
+    label(ctx, dy > 12 ? "descend to the ring" : dy < -12 ? "climb to the ring"
+          : "level with the ring", cx, y + h - 8, 10, MUTED, "center");
+  }
+}
+
+// ---------------------------------------------------------------- warnings
+export function drawWarnings(ctx, s, W, H, now) {
+  const warnings = [];
+  if (s.warning && s.warningTimer > 0) warnings.push(s.warning);
+  if (s.fuel > 0 && s.fuel / Math.max(1, s.route.fuel) < 0.18 &&
+      s.phase !== "landed") warnings.push("LOW FUEL — thermals are free lift");
+  if (s.hull > 0 && s.hull < 32 && s.phase !== "landed") {
+    warnings.push("HULL CRITICAL — one more clip ends the route");
+  }
+  if (!warnings.length) return;
+
+  const blink = Math.floor(now / 380) % 2 === 0;
+  warnings.slice(0, 2).forEach((text, i) => {
+    ctx.font = `800 19px ${FONT}`;
+    const tw = ctx.measureText(text).width;
+    const w = tw + 64, h = 42, x = W / 2 - w / 2, y = 196 + i * 50;
+    roundRect(ctx, x, y, w, h, 12);
+    ctx.fillStyle = blink ? "rgba(120, 26, 16, 0.82)" : "rgba(80, 18, 12, 0.82)";
+    ctx.fill();
+    ctx.strokeStyle = blink ? RED : "rgba(255,138,112,0.5)";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    label(ctx, "⚠", x + 26, y + h / 2 + 1, 19, GOLD, "center");
+    value(ctx, text, W / 2 + 12, y + h / 2 + 1, 19, "#ffe9e2");
+  });
+}
+
+// ------------------------------------------------------------ floating text
+export function drawFloatingTexts(ctx, floating, W, H) {
+  floating.forEach((t, i) => {
+    const k = clamp(t.age / Math.max(0.01, t.life), 0, 1);
+    const rise = k * 64;
+    const alpha = k < 0.12 ? k / 0.12 : 1 - Math.max(0, (k - 0.55) / 0.45);
+    const pop = 1 + 0.18 * Math.max(0, 1 - t.age * 5);
+    const x = W / 2 + (t.dx || 0);
+    const y = H * 0.36 - rise + i * 6;
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    ctx.font = `900 ${Math.round(t.size * pop)}px ${FONT}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = "rgba(11,17,29,0.78)";
+    ctx.strokeText(t.text, x, y);
+    ctx.fillStyle = t.color;
+    ctx.fillText(t.text, x, y);
+    ctx.restore();
+  });
 }

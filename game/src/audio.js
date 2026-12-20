@@ -1,146 +1,228 @@
-// WebAudio synthesis: engine hum, wind, ring chimes, thermal whoosh,
-// touchdown and crash. Everything is generated; no audio files ship.
+// Skyhook Courier — all sound is synthesised live with WebAudio.
+// No audio files: a puttering engine bed plus short oscillator/noise
+// one-shots for rings, thermals, warnings and landings.
 
-let ctx = null;
-let engineOsc = null;
-let engineGain = null;
-let windGain = null;
+let ctx = null;          // AudioContext, created on first user gesture
+let master = null;       // master gain -> destination
 let muted = false;
 
-export function ensureAudio() {
-  if (ctx) { if (ctx.state === "suspended") ctx.resume(); return; }
-  try {
-    ctx = new (window.AudioContext || window.webkitAudioContext)();
-  } catch { return; }
-  const master = ctx.createGain();
-  master.gain.value = 0.9;
-  master.connect(ctx.destination);
-  ctx._master = master;
+// Engine bed nodes (built once, then steered every frame).
+let engineOsc = null;    // low sawtooth = crankshaft rumble
+let engineSub = null;    // triangle an octave below for body
+let engineFilter = null; // lowpass that opens with throttle
+let engineGain = null;
+let windSrc = null;      // looping filtered noise = slipstream
+let windFilter = null;
+let windGain = null;
 
-  // Propeller engine: two detuned saws through a lowpass, pitch follows RPM.
-  engineOsc = ctx.createOscillator();
-  engineOsc.type = "sawtooth";
-  const engineOsc2 = ctx.createOscillator();
-  engineOsc2.type = "square";
-  const engineFilter = ctx.createBiquadFilter();
+function makeNoiseBuffer(seconds) {
+  const len = Math.floor(ctx.sampleRate * seconds);
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const data = buf.getChannelData(0);
+  let last = 0;
+  for (let i = 0; i < len; i++) {
+    // Slightly brown noise: softer than white, closer to rushing air.
+    const white = Math.random() * 2 - 1;
+    last = (last + 0.04 * white) / 1.04;
+    data[i] = last * 3.2;
+  }
+  return buf;
+}
+
+function buildEngine() {
+  engineFilter = ctx.createBiquadFilter();
   engineFilter.type = "lowpass";
-  engineFilter.frequency.value = 520;
+  engineFilter.frequency.value = 420;
+  engineFilter.Q.value = 2.2;
   engineGain = ctx.createGain();
   engineGain.gain.value = 0;
-  engineOsc.connect(engineFilter);
-  engineOsc2.connect(engineFilter);
-  engineFilter.connect(engineGain);
-  engineGain.connect(master);
-  engineOsc.start();
-  engineOsc2.start();
-  ctx._engineOsc2 = engineOsc2;
+  engineFilter.connect(engineGain).connect(master);
 
-  // Wind: looping filtered noise, loudness follows airspeed.
-  const len = ctx.sampleRate * 2;
-  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-  const noise = ctx.createBufferSource();
-  noise.buffer = buffer;
-  noise.loop = true;
-  const windFilter = ctx.createBiquadFilter();
+  engineOsc = ctx.createOscillator();
+  engineOsc.type = "sawtooth";
+  engineOsc.frequency.value = 58;
+  engineOsc.connect(engineFilter);
+  engineOsc.start();
+
+  engineSub = ctx.createOscillator();
+  engineSub.type = "triangle";
+  engineSub.frequency.value = 29;
+  const subGain = ctx.createGain();
+  subGain.gain.value = 0.7;
+  engineSub.connect(subGain).connect(engineFilter);
+  engineSub.start();
+
+  windFilter = ctx.createBiquadFilter();
   windFilter.type = "bandpass";
-  windFilter.frequency.value = 900;
-  windFilter.Q.value = 0.6;
+  windFilter.frequency.value = 700;
+  windFilter.Q.value = 0.55;
   windGain = ctx.createGain();
   windGain.gain.value = 0;
-  noise.connect(windFilter);
-  windFilter.connect(windGain);
-  windGain.connect(master);
-  noise.start();
-  ctx._noiseBuffer = buffer;
+  windFilter.connect(windGain).connect(master);
+
+  windSrc = ctx.createBufferSource();
+  windSrc.buffer = makeNoiseBuffer(2.5);
+  windSrc.loop = true;
+  windSrc.connect(windFilter);
+  windSrc.start();
 }
 
+export function ensureAudio() {
+  if (!ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = muted ? 0 : 0.85;
+    master.connect(ctx.destination);
+    buildEngine();
+  }
+  if (ctx.state === "suspended") ctx.resume();
+}
+
+export function toggleMute() {
+  muted = !muted;
+  if (master) {
+    const t = ctx.currentTime;
+    master.gain.cancelScheduledValues(t);
+    master.gain.setTargetAtTime(muted ? 0 : 0.85, t, 0.03);
+  }
+  return muted;
+}
+
+export function isMuted() {
+  return muted;
+}
+
+// Called every frame while flying. throttle 0..1, speed in m/s,
+// running=false silences the engine (crash / out of fuel / menu).
 export function setEngine(throttle, speed, running) {
-  if (!ctx || muted) return;
+  if (!ctx || !engineOsc) return;
   const t = ctx.currentTime;
-  const rpm = running ? 52 + throttle * 78 + speed * 0.35 : 0;
-  engineOsc.frequency.setTargetAtTime(Math.max(1, rpm), t, 0.08);
-  ctx._engineOsc2.frequency.setTargetAtTime(Math.max(1, rpm * 1.5 + 3), t, 0.08);
-  engineGain.gain.setTargetAtTime(running ? 0.028 + throttle * 0.05 : 0, t, 0.12);
-  windGain.gain.setTargetAtTime(running ? Math.min(0.09, speed * 0.0011) : 0, t, 0.2);
+  const thr = Math.max(0, Math.min(1, throttle || 0));
+  const spd = Math.max(0, speed || 0);
+  const rpm = 52 + thr * 96 + spd * 0.35;          // putter rate, Hz
+  engineOsc.frequency.setTargetAtTime(rpm, t, 0.09);
+  engineSub.frequency.setTargetAtTime(rpm / 2, t, 0.09);
+  engineFilter.frequency.setTargetAtTime(300 + thr * 1500, t, 0.12);
+  engineGain.gain.setTargetAtTime(running ? 0.05 + thr * 0.11 : 0, t, 0.14);
+  // Slipstream grows with airspeed even in a glide.
+  windFilter.frequency.setTargetAtTime(420 + spd * 17, t, 0.2);
+  windGain.gain.setTargetAtTime(Math.min(0.14, spd * 0.0016), t, 0.25);
 }
 
-function tone(freq, dur, type = "sine", vol = 0.16, slideTo = null, delay = 0) {
-  if (!ctx || muted) return;
+// --- one-shot helpers -------------------------------------------------
+
+function tone({ type = "sine", from, to = from, dur = 0.2, vol = 0.2,
+                delay = 0, attack = 0.008 }) {
+  if (!ctx) return;
   const t0 = ctx.currentTime + delay;
   const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
+  const g = ctx.createGain();
   osc.type = type;
-  osc.frequency.setValueAtTime(freq, t0);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
-  gain.gain.setValueAtTime(0, t0);
-  gain.gain.linearRampToValueAtTime(vol, t0 + 0.012);
-  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  osc.connect(gain);
-  gain.connect(ctx._master);
+  osc.frequency.setValueAtTime(from, t0);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(20, to), t0 + dur);
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(vol, t0 + attack);
+  g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  osc.connect(g).connect(master);
   osc.start(t0);
   osc.stop(t0 + dur + 0.05);
 }
 
-export function ringChime(combo, centred) {
-  const base = 660 * Math.pow(1.059, Math.min(combo, 8));
-  tone(base, 0.32, "sine", 0.18);
-  tone(base * 1.5, 0.4, "sine", 0.14, null, 0.07);
-  if (centred) tone(base * 2, 0.55, "triangle", 0.16, null, 0.14);
-}
-
-// Entering a thermal: a rising filtered-noise whoosh plus a soft major
-// arpeggio, pitch scaled by how strong the lift is.
-export function thermalRise(lift) {
-  if (!ctx || muted) return;
-  const t0 = ctx.currentTime;
+function noiseBurst({ dur = 0.3, vol = 0.25, freq = 900, q = 0.8,
+                      type = "lowpass", delay = 0, sweepTo = null }) {
+  if (!ctx) return;
+  const t0 = ctx.currentTime + delay;
   const src = ctx.createBufferSource();
-  src.buffer = ctx._noiseBuffer;
-  src.loop = true;
-  const filter = ctx.createBiquadFilter();
-  filter.type = "bandpass";
-  filter.Q.value = 1.4;
-  filter.frequency.setValueAtTime(420, t0);
-  filter.frequency.exponentialRampToValueAtTime(420 + lift * 170, t0 + 0.85);
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(0, t0);
-  gain.gain.linearRampToValueAtTime(0.13, t0 + 0.18);
-  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.05);
-  src.connect(filter);
-  filter.connect(gain);
-  gain.connect(ctx._master);
+  src.buffer = makeNoiseBuffer(Math.max(0.4, dur + 0.1));
+  const f = ctx.createBiquadFilter();
+  f.type = type;
+  f.frequency.setValueAtTime(freq, t0);
+  if (sweepTo) f.frequency.exponentialRampToValueAtTime(sweepTo, t0 + dur);
+  f.Q.value = q;
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+  src.connect(f).connect(g).connect(master);
   src.start(t0);
-  src.stop(t0 + 1.15);
-  const base = 392 + lift * 22;
-  tone(base, 0.4, "triangle", 0.1, null, 0.05);
-  tone(base * 1.26, 0.45, "triangle", 0.09, null, 0.16);
-  tone(base * 1.5, 0.55, "triangle", 0.09, null, 0.27);
+  src.stop(t0 + dur + 0.05);
 }
 
-export function missBuzz() { tone(196, 0.28, "triangle", 0.12, 147); }
+// --- game events ------------------------------------------------------
+
+export function ringChime(combo = 1, centred = false) {
+  // Pentatonic ladder: longer streaks ring higher.
+  const steps = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24];
+  const semi = steps[Math.min(steps.length - 1, Math.max(0, combo - 1))];
+  const base = 659.25 * Math.pow(2, semi / 12);   // E5 upward
+  tone({ type: "sine", from: base, dur: 0.5, vol: 0.24 });
+  tone({ type: "sine", from: base * 2, dur: 0.34, vol: 0.1, delay: 0.02 });
+  tone({ type: "triangle", from: base * 1.5, dur: 0.4, vol: 0.12, delay: 0.07 });
+  if (centred) {
+    tone({ type: "sine", from: base * 3, dur: 0.55, vol: 0.08, delay: 0.12 });
+    tone({ type: "sine", from: base * 1.25, dur: 0.6, vol: 0.14, delay: 0.14 });
+  }
+}
+
+export function thermalRise(lift = 5) {
+  const strength = Math.max(0.4, Math.min(1.4, lift / 7));
+  // Warm updraft whoosh plus a soft rising fifth.
+  noiseBurst({ dur: 0.9, vol: 0.1 * strength, freq: 480, sweepTo: 1500,
+               type: "bandpass", q: 1.1 });
+  tone({ type: "sine", from: 392, to: 587, dur: 0.75, vol: 0.1 * strength });
+  tone({ type: "sine", from: 587, to: 784, dur: 0.6, vol: 0.07 * strength, delay: 0.28 });
+}
+
+export function missBuzz() {
+  tone({ type: "square", from: 185, to: 146, dur: 0.26, vol: 0.07 });
+  tone({ type: "square", from: 139, to: 110, dur: 0.3, vol: 0.06, delay: 0.05 });
+}
+
 export function clipThud() {
-  tone(82, 0.3, "sine", 0.3, 44);
-  tone(240, 0.12, "square", 0.06, 90);
+  noiseBurst({ dur: 0.22, vol: 0.32, freq: 380, sweepTo: 120 });
+  tone({ type: "sine", from: 110, to: 48, dur: 0.28, vol: 0.3 });
+  tone({ type: "triangle", from: 740, to: 520, dur: 0.12, vol: 0.05, delay: 0.02 });
 }
-export function stallHorn() { tone(880, 0.16, "square", 0.045); }
-export function uiClick() { tone(520, 0.07, "triangle", 0.1, 700); }
-export function touchdownSqueak(smooth) {
-  tone(smooth ? 1250 : 900, 0.22, "sine", 0.1, smooth ? 900 : 520);
-  tone(98, 0.35, "sine", 0.22, 55, 0.03);
-}
+
 export function crashBoom() {
-  tone(64, 0.9, "sine", 0.4, 30);
-  tone(320, 0.5, "sawtooth", 0.1, 60);
-  tone(1200, 0.3, "square", 0.05, 200, 0.05);
+  noiseBurst({ dur: 1.15, vol: 0.5, freq: 900, sweepTo: 70 });
+  tone({ type: "sine", from: 96, to: 30, dur: 1.1, vol: 0.45 });
+  noiseBurst({ dur: 0.5, vol: 0.18, freq: 2600, sweepTo: 500, delay: 0.06 });
 }
-export function fanfare(grade) {
-  const notes = grade === "S" ? [523, 659, 784, 1047, 1319] : [523, 659, 784, 1047];
-  notes.forEach((n, i) => tone(n, 0.5, "triangle", 0.16, null, i * 0.13));
+
+export function stallHorn() {
+  // Two short warning blasts; caller re-triggers while stalled.
+  for (const delay of [0, 0.22]) {
+    tone({ type: "sawtooth", from: 466, dur: 0.16, vol: 0.075, delay, attack: 0.02 });
+    tone({ type: "sawtooth", from: 622, dur: 0.16, vol: 0.045, delay, attack: 0.02 });
+  }
 }
-export function toggleMute() {
-  muted = !muted;
-  if (ctx && muted) { engineGain.gain.value = 0; windGain.gain.value = 0; }
-  return muted;
+
+export function touchdownSqueak(smooth = true) {
+  // Tyre chirp, then a gentle settling thump on a greaser.
+  noiseBurst({ dur: smooth ? 0.16 : 0.3, vol: smooth ? 0.1 : 0.2,
+               freq: 2100, sweepTo: 1300, type: "bandpass", q: 6 });
+  tone({ type: "sine", from: 82, to: 44, dur: 0.32, vol: smooth ? 0.12 : 0.26, delay: 0.03 });
+  if (smooth) tone({ type: "sine", from: 880, dur: 0.4, vol: 0.07, delay: 0.22 });
 }
-export function isMuted() { return muted; }
+
+export function fanfare(grade = "C") {
+  const good = grade === "S" || grade === "A";
+  const notes = good ? [523.25, 659.25, 783.99, 1046.5]
+                     : [392, 523.25, 659.25];
+  notes.forEach((f, i) => {
+    tone({ type: "triangle", from: f, dur: 0.55, vol: 0.18, delay: i * 0.13 });
+    tone({ type: "sine", from: f * 2, dur: 0.4, vol: 0.05, delay: i * 0.13 });
+  });
+  if (grade === "S") {
+    tone({ type: "triangle", from: 1318.5, dur: 0.9, vol: 0.16, delay: 0.55 });
+    tone({ type: "sine", from: 1568, dur: 0.9, vol: 0.06, delay: 0.68 });
+  }
+}
+
+export function uiClick() {
+  tone({ type: "triangle", from: 1175, to: 880, dur: 0.07, vol: 0.09 });
+  noiseBurst({ dur: 0.04, vol: 0.04, freq: 3200, type: "highpass" });
+}
